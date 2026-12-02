@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""到价提醒：跌破加仓价、涨到清仓价时通知。只提醒，不下单。"""
+"""到价提醒：同一只股票可以设多档跌破、多档涨到，到价才通知。只提醒，不下单。"""
 
 from __future__ import annotations
 
@@ -62,6 +62,7 @@ def load_server_env() -> None:
     """读取 server.env。已经在系统环境里的值优先，方便本机 start.bat 锁在 127.0.0.1。"""
     if not ENV_PATH.exists():
         return
+    local = os.environ.get("ALERT_HOST", "").strip() in {"127.0.0.1", "localhost", "::1"}
     for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -69,6 +70,8 @@ def load_server_env() -> None:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip().strip('"').strip("'")
+        if local and key == "ALERT_PASSWORD":
+            continue
         if key and key not in os.environ:
             os.environ[key] = value
 
@@ -115,7 +118,7 @@ def authorized(header: str) -> bool:
     _user, separator, given = decoded.partition(":")
     if not separator:
         return False
-    return secrets.compare_digest(given, password)
+    return secrets.compare_digest(given.encode("utf-8"), password.encode("utf-8"))
 
 
 def keep_awake(on: bool) -> None:
@@ -192,11 +195,125 @@ def clean_plan(value) -> str:
     return text
 
 
-def check_prices(buy, sell) -> None:
-    if buy is None and sell is None:
+def rung_key(side: str, price: float) -> str:
+    return f"{side}:{price:.3f}"
+
+
+def coerce_rungs(raw) -> list[dict]:
+    rows = []
+    if not isinstance(raw, list):
+        return rows
+    for item in raw:
+        if not isinstance(item, dict) or item.get("price") is None:
+            continue
+        try:
+            price = round(float(item["price"]), 3)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        rows.append({"price": price, "plan": clean_plan(item.get("plan"))})
+    return rows
+
+
+def migrate_rule(rule: dict) -> None:
+    if "buys" in rule or "sells" in rule:
+        rule["buys"] = coerce_rungs(rule.get("buys"))
+        rule["sells"] = coerce_rungs(rule.get("sells"))
+    else:
+        plan = clean_plan(rule.get("plan"))
+        buys = []
+        sells = []
+        if rule.get("buy_below") is not None:
+            buys.append({"price": round(float(rule["buy_below"]), 3), "plan": plan})
+        if rule.get("sell_above") is not None:
+            sells.append({"price": round(float(rule["sell_above"]), 3), "plan": plan})
+        rule["buys"] = buys
+        rule["sells"] = sells
+    rule.pop("buy_below", None)
+    rule.pop("sell_above", None)
+    rule.pop("plan", None)
+
+
+def parse_rung_list(raw, label: str) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"{label}格式不对")
+    if len(raw) > 6:
+        raise ValueError(f"{label}最多 6 档")
+    rows = []
+    for item in raw:
+        if isinstance(item, dict):
+            price = parse_price(item.get("price"), label)
+            plan = clean_plan(item.get("plan"))
+        else:
+            price = parse_price(item, label)
+            plan = ""
+        if price is None:
+            continue
+        rows.append({"price": price, "plan": plan})
+    return rows
+
+
+def normalize_ladders(buys: list[dict], sells: list[dict]) -> tuple[list[dict], list[dict]]:
+    buys = sorted(buys, key=lambda row: row["price"], reverse=True)
+    sells = sorted(sells, key=lambda row: row["price"])
+    for label, rows in (("跌破价", buys), ("涨到价", sells)):
+        for index, row in enumerate(rows):
+            if any(same_price(row["price"], other["price"]) for other in rows[:index]):
+                raise ValueError(f"{label}不要重复")
+    if not buys and not sells:
         raise ValueError("跌破价和涨到价至少填一个")
-    if buy is not None and sell is not None and buy >= sell:
-        raise ValueError("加仓价要低于清仓价")
+    if buys and sells and buys[0]["price"] >= sells[0]["price"]:
+        raise ValueError("跌破价要低于涨到价")
+    return buys, sells
+
+
+def parse_ladders(payload: dict) -> tuple[list[dict], list[dict]]:
+    if "buys" in payload or "sells" in payload:
+        buys = parse_rung_list(payload.get("buys"), "跌破价")
+        sells = parse_rung_list(payload.get("sells"), "涨到价")
+    else:
+        plan = clean_plan(payload.get("plan"))
+        buy = parse_price(payload.get("buy_below"), "跌破价")
+        sell = parse_price(payload.get("sell_above"), "涨到价")
+        buys = [{"price": buy, "plan": plan}] if buy is not None else []
+        sells = [{"price": sell, "plan": plan}] if sell is not None else []
+    return normalize_ladders(buys, sells)
+
+
+def crossing_should_alert(slot: dict, hit: bool, clear: bool) -> bool:
+    """新档如果现价已经在线外，只记住、不补发。等价格走回去再穿过来才提醒。"""
+    if hit:
+        if not slot.get("armed"):
+            slot["armed"] = True
+            slot["latched"] = True
+            return False
+        if slot.get("latched"):
+            return False
+        slot["latched"] = True
+        return True
+    slot["armed"] = True
+    if clear:
+        slot["latched"] = False
+    return False
+
+
+def make_ladder_alert(name: str, code: str, kind: str, price: float, hits: list[dict]) -> dict:
+    verb = "跌破" if kind == "buy" else "涨到"
+    if len(hits) == 1:
+        line = hits[0]["price"]
+        title = f"{name} {verb} {fmt_price(line)}"
+        body = f"{name}（{code}）现价 {fmt_price(price)}，已经{verb} {fmt_price(line)}。"
+        plan = hits[0].get("plan") or ""
+        if plan:
+            body += f"计划：{plan}"
+        return {"kind": kind, "title": title, "body": body}
+    lines = [f"{fmt_price(item['price'])}  {item.get('plan') or '到价'}" for item in hits]
+    title = f"{name} 连过 {len(hits)} 档{verb}"
+    body = f"{name}（{code}）\n" + "\n".join(lines) + f"\n现价 {fmt_price(price)}"
+    return {"kind": kind, "title": title, "body": body}
 
 
 def symbol_from_code(raw: str) -> str:
@@ -512,9 +629,35 @@ class Engine:
         rules = stored.get("rules") if isinstance(stored.get("rules"), list) else []
         self.config = {"notify": notify, "rules": rules}
         self.state = load_json(STATE_PATH, {})
+        state_dirty = self.migrate_loaded()
         self.quotes: dict[str, dict] = {}
         self.events: list[str] = []
         self.save_config()
+        if state_dirty:
+            self.save_state()
+
+    def migrate_loaded(self) -> bool:
+        state_dirty = False
+        for rule in self.config["rules"]:
+            migrate_rule(rule)
+            remembered = self.state.get(rule["id"])
+            if not isinstance(remembered, dict) or "rungs" in remembered:
+                continue
+            if not any(key in remembered for key in ("buy_latched", "sell_latched", "last_alert")):
+                continue
+            rungs = {}
+            for side, rows, old_key in (
+                ("buy", rule.get("buys") or [], "buy_latched"),
+                ("sell", rule.get("sells") or [], "sell_latched"),
+            ):
+                latched = bool(remembered.get(old_key))
+                for rung in rows:
+                    rungs[rung_key(side, rung["price"])] = {"armed": True, "latched": latched}
+            remembered["rungs"] = rungs
+            remembered.pop("buy_latched", None)
+            remembered.pop("sell_latched", None)
+            state_dirty = True
+        return state_dirty
 
     def log(self, text: str) -> None:
         line = datetime.now().strftime("%H:%M:%S ") + text
@@ -548,13 +691,10 @@ class Engine:
                         "code": rule["code"],
                         "name": rule.get("name") or rule["code"],
                         "board": rule.get("board") or "",
-                        "buy_below": rule.get("buy_below"),
-                        "sell_above": rule.get("sell_above"),
-                        "plan": rule.get("plan") or "",
+                        "buys": [public_rung("buy", rung, remembered) for rung in rule.get("buys") or []],
+                        "sells": [public_rung("sell", rung, remembered) for rung in rule.get("sells") or []],
                         "enabled": bool(rule.get("enabled", True)),
                         "quote": public_quote(quote),
-                        "buy_latched": bool(remembered.get("buy_latched")),
-                        "sell_latched": bool(remembered.get("sell_latched")),
                         "last_alert": remembered.get("last_alert") or "",
                     }
                 )
@@ -582,9 +722,7 @@ class Engine:
             symbol = symbol_from_code(raw_symbol)
         else:
             symbol = symbol_from_code(str(payload.get("code") or payload.get("name") or ""))
-        buy = parse_price(payload.get("buy_below"), "跌破加仓价")
-        sell = parse_price(payload.get("sell_above"), "涨到清仓价")
-        check_prices(buy, sell)
+        buys, sells = parse_ladders(payload)
         try:
             quotes = fetch_quotes([symbol], datetime.now())
         except RuntimeError as exc:
@@ -594,16 +732,15 @@ class Engine:
             raise ValueError("没查到这只股票，代码是不是写错了")
         with self.lock:
             if any(item["symbol"] == symbol for item in self.config["rules"]):
-                raise ValueError("这只已经在列表里，直接改价格就行")
+                raise ValueError("这只已经在列表里，到卡片上再加一档就行")
             rule = {
                 "id": uuid.uuid4().hex[:8],
                 "symbol": symbol,
                 "code": quote["code"] or symbol[2:],
                 "name": quote["name"] or str(payload.get("name") or symbol[2:]),
                 "board": str(payload.get("board") or ""),
-                "buy_below": buy,
-                "sell_above": sell,
-                "plan": clean_plan(payload.get("plan")),
+                "buys": buys,
+                "sells": sells,
                 "enabled": True,
             }
             self.config["rules"].insert(0, rule)
@@ -618,29 +755,23 @@ class Engine:
             rule = next((item for item in self.config["rules"] if item["id"] == rule_id), None)
             if rule is None:
                 raise ValueError("这条监控已经不在了")
+            buys = sells = None
+            if "buys" in payload or "sells" in payload:
+                buys, sells = parse_ladders(payload)
             if "enabled" in payload:
                 rule["enabled"] = bool(payload["enabled"])
-            if "buy_below" in payload or "sell_above" in payload:
-                buy = (
-                    parse_price(payload.get("buy_below"), "跌破加仓价")
-                    if "buy_below" in payload
-                    else rule.get("buy_below")
-                )
-                sell = (
-                    parse_price(payload.get("sell_above"), "涨到清仓价")
-                    if "sell_above" in payload
-                    else rule.get("sell_above")
-                )
-                check_prices(buy, sell)
+            if buys is not None and sells is not None:
+                rule["buys"] = buys
+                rule["sells"] = sells
                 remembered = self.state.setdefault(rule_id, {})
-                if not same_price(buy, rule.get("buy_below")):
-                    remembered["buy_latched"] = False
-                if not same_price(sell, rule.get("sell_above")):
-                    remembered["sell_latched"] = False
-                rule["buy_below"] = buy
-                rule["sell_above"] = sell
-            if "plan" in payload:
-                rule["plan"] = clean_plan(payload.get("plan"))
+                old = remembered.get("rungs") or {}
+                kept = {}
+                for side, rows in (("buy", buys), ("sell", sells)):
+                    for rung in rows:
+                        key = rung_key(side, rung["price"])
+                        if key in old:
+                            kept[key] = old[key]
+                remembered["rungs"] = kept
             self.save_config()
             self.save_state()
 
@@ -739,33 +870,53 @@ class Engine:
         price = quote["price"]
         buffer = max(0.02, round(price * 0.0005, 2))
         remembered = self.state.setdefault(rule["id"], {})
+        rungs_state = remembered.setdefault("rungs", {})
         name = quote.get("name") or rule.get("name") or rule["code"]
+        live = set()
+        buy_hits = []
+        sell_hits = []
+        for rung in rule.get("buys") or []:
+            key = rung_key("buy", rung["price"])
+            live.add(key)
+            slot = rungs_state.setdefault(key, {"armed": False, "latched": False})
+            line = rung["price"]
+            if crossing_should_alert(slot, price <= line, price >= line + buffer):
+                buy_hits.append(rung)
+        for rung in rule.get("sells") or []:
+            key = rung_key("sell", rung["price"])
+            live.add(key)
+            slot = rungs_state.setdefault(key, {"armed": False, "latched": False})
+            line = rung["price"]
+            if crossing_should_alert(slot, price >= line, price <= line - buffer):
+                sell_hits.append(rung)
+        for key in list(rungs_state):
+            if key not in live:
+                rungs_state.pop(key, None)
         alerts = []
-        buy = rule.get("buy_below")
-        sell = rule.get("sell_above")
-        if buy is not None:
-            if price <= buy:
-                if not remembered.get("buy_latched"):
-                    alerts.append(make_alert(name, rule["code"], "buy", price, buy, rule.get("plan") or ""))
-                    remembered["buy_latched"] = True
-                    remembered["last_alert"] = now.strftime("%H:%M") + " 已提醒加仓"
-            elif price >= buy + buffer:
-                remembered["buy_latched"] = False
-        if sell is not None:
-            if price >= sell:
-                if not remembered.get("sell_latched"):
-                    alerts.append(make_alert(name, rule["code"], "sell", price, sell, rule.get("plan") or ""))
-                    remembered["sell_latched"] = True
-                    remembered["last_alert"] = now.strftime("%H:%M") + " 已提醒清仓"
-            elif price <= sell - buffer:
-                remembered["sell_latched"] = False
+        notes = []
+        if buy_hits:
+            alerts.append(make_ladder_alert(name, rule["code"], "buy", price, buy_hits))
+            notes.append(
+                f"已提醒跌破 {fmt_price(buy_hits[0]['price'])}"
+                if len(buy_hits) == 1
+                else f"已提醒 {len(buy_hits)} 档跌破"
+            )
+        if sell_hits:
+            alerts.append(make_ladder_alert(name, rule["code"], "sell", price, sell_hits))
+            notes.append(
+                f"已提醒涨到 {fmt_price(sell_hits[0]['price'])}"
+                if len(sell_hits) == 1
+                else f"已提醒 {len(sell_hits)} 档涨到"
+            )
+        if notes:
+            remembered["last_alert"] = now.strftime("%H:%M") + " " + "，".join(notes)
         return alerts
 
     def send(self, item: dict, notify: dict) -> list[str]:
         title = item["title"]
         body = item["body"]
         if item.get("kind") != "test":
-            self.log(f"{title}。{body}")
+            self.log(f"{title}。{body.replace(chr(10), '；')}")
         errors = []
         if os.name == "nt" and notify.get("sound", True):
             try:
@@ -813,7 +964,7 @@ class Engine:
             {
                 "kind": "test",
                 "title": "到价提醒测试",
-                "body": "这是一条测试。真正跌破加仓价或涨到清仓价时，也是这样叫你。",
+                "body": "这是一条测试。真正跌破或涨到某一档时，也是这样叫你。",
             },
             notify,
         )
@@ -825,16 +976,13 @@ class Engine:
         return {"ok": True, "message": "电脑这边已发送。微信还没填，人离开电脑就收不到。"}
 
 
-def make_alert(name: str, code: str, kind: str, price: float, line: float, plan: str = "") -> dict:
-    if kind == "buy":
-        title = f"{name} 跌破 {fmt_price(line)}"
-        body = f"{name}（{code}）现价 {fmt_price(price)}，已经到加仓价 {fmt_price(line)}。"
-    else:
-        title = f"{name} 涨到 {fmt_price(line)}"
-        body = f"{name}（{code}）现价 {fmt_price(price)}，已经到清仓价 {fmt_price(line)}。"
-    if plan:
-        body += f"计划：{plan}"
-    return {"kind": kind, "title": title, "body": body}
+def public_rung(side: str, rung: dict, remembered: dict) -> dict:
+    slot = (remembered.get("rungs") or {}).get(rung_key(side, rung["price"])) or {}
+    return {
+        "price": rung["price"],
+        "plan": rung.get("plan") or "",
+        "latched": bool(slot.get("latched")),
+    }
 
 
 def public_quote(quote: dict) -> dict | None:
@@ -942,11 +1090,18 @@ PAGE = r"""<!DOCTYPE html>
   .chg { font-variant-numeric: tabular-nums; font-weight: 650; }
   .up { color: var(--up); }
   .down { color: var(--down); }
-  .lines { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
-  .line { background: #f6f0e6; border-radius: 12px; padding: 10px; }
-  .line b { display: block; font-size: 12px; font-weight: 650; color: var(--muted); }
-  .line input { margin-top: 6px; }
-  .sub { margin: 6px 0 0; font-size: 13px; }
+  .ladders { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+  .ladder { background: #f6f0e6; border-radius: 12px; padding: 10px 10px 8px; }
+  .ladder h3 { margin: 0 0 8px; font-size: 12px; font-weight: 650; color: var(--muted); }
+  .rung { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+  .rung + .rung { margin-top: 8px; }
+  .rung input { margin: 0; padding: 8px 10px; }
+  .sub { margin: 0; min-height: 1.15em; font-size: 13px; grid-column: 1 / -1; }
+  .rung.next .sub { color: var(--ink); font-weight: 650; }
+  button.tiny, button.add-rung {
+    background: transparent; color: var(--muted); padding: 6px 2px; font-size: 13px;
+  }
+  button.add-rung { color: #8a4b12; margin-top: 8px; padding: 4px 0; }
   .card-error { margin: 8px 0 0; color: var(--up); font-size: 13px; min-height: 1em; }
   .settings, .log { margin-top: 18px; padding: 16px 18px 18px; }
   h2 { margin: 0 0 8px; font-size: 16px; }
@@ -959,11 +1114,10 @@ PAGE = r"""<!DOCTYPE html>
   #log { list-style: none; padding: 0; margin: 8px 0 0; }
   #log li { padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; color: #4e453c; }
   .note-field { grid-column: 1 / -1; }
-  .plan { margin-top: 10px; }
   .empty { padding: 8px 2px 0; color: var(--muted); }
   a { color: #8a4b12; }
   @media (max-width: 800px) {
-    form, .grid, .lines { grid-template-columns: 1fr; }
+    form, .grid, .ladders { grid-template-columns: 1fr; }
     h1 { font-size: 32px; }
   }
 </style>
@@ -972,7 +1126,7 @@ PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <p class="eyebrow">只提醒，不下单</p>
   <h1>到价提醒</h1>
-  <p class="lead">跌破加仓价、涨到清仓价时发微信，交易计划会写在同一条消息里。这个页面可以关掉，程序在服务器上跑。</p>
+  <p class="lead">一只股票一张卡片。跌破、涨到都可以加好几档，每一档单独一句计划，到了才提醒。这个页面可以关掉，程序在服务器上跑。</p>
   <div id="status" class="status wait"><i></i><span>正在连接</span></div>
   <div id="away" class="banner" hidden></div>
 
@@ -982,15 +1136,15 @@ PAGE = r"""<!DOCTYPE html>
       <input id="code" type="search" placeholder="代码或名称，如 600519 / 茅台" autocomplete="off" spellcheck="false">
       <div id="suggest" class="suggest" hidden></div>
     </div>
-    <label>跌破加仓
+    <label>跌破
       <input id="buy" type="text" inputmode="decimal" placeholder="价格" autocomplete="off">
     </label>
-    <label>涨到清仓
+    <label>涨到
       <input id="sell" type="text" inputmode="decimal" placeholder="价格" autocomplete="off">
     </label>
     <button type="submit" id="add-btn">开始监控</button>
-    <label class="note-field">交易计划
-      <input id="plan" type="text" maxlength="80" placeholder="到价时发给你，例如：只加 100 股，加完关掉软件" autocomplete="off">
+    <label class="note-field">这一档的计划
+      <input id="plan" type="text" maxlength="80" placeholder="例如：加 100 股。两边都填时，这句话先写在两档上" autocomplete="off">
     </label>
     <p id="form-error" class="error"></p>
   </form>
@@ -1073,18 +1227,112 @@ async function post(url, payload) {
   return data;
 }
 
-function describe(price, line, side, fresh) {
-  if (line == null) return "没设";
+function describe(price, line, side, fresh, latched) {
+  if (line == null || Number.isNaN(Number(line))) return "";
   if (price == null) return "等行情";
   const distance = side === "buy" ? price - line : line - price;
   const hit = side === "buy" ? price <= line : price >= line;
-  if (!fresh) {
-    return hit ? "上次行情已经到线，开盘后才会提醒" : "距线 " + fmt(distance);
-  }
-  if (side === "buy") return hit ? "已经跌破，看加仓" : "还要跌 " + fmt(distance);
-  return hit ? "已经涨到，看清仓" : "还要涨 " + fmt(distance);
+  if (hit && latched) return "这档已经叫过你";
+  if (!fresh) return hit ? "上次行情已经到线，开盘后才会提醒" : "距线 " + fmt(distance);
+  if (side === "buy") return hit ? "已经跌破" : "还要跌 " + fmt(distance);
+  return hit ? "已经涨到" : "还要涨 " + fmt(distance);
 }
 
+function readLadder(card, side) {
+  const rows = [];
+  card.querySelectorAll('[data-side="' + side + '"] .rung').forEach((row) => {
+    const price = row.querySelector('[data-role="price"]').value.trim();
+    const plan = row.querySelector('[data-role="plan"]').value.trim();
+    if (!price) return;
+    rows.push({price, plan});
+  });
+  return rows;
+}
+function rungRow(card, side, rung) {
+  const row = el("div", "rung");
+  if (!rung) row.dataset.draft = "1";
+  const price = document.createElement("input");
+  price.type = "text";
+  price.inputMode = "decimal";
+  price.dataset.role = "price";
+  price.autocomplete = "off";
+  price.placeholder = "价格";
+  price.value = rung ? String(rung.price) : "";
+  const plan = document.createElement("input");
+  plan.type = "text";
+  plan.maxLength = 80;
+  plan.dataset.role = "plan";
+  plan.autocomplete = "off";
+  plan.placeholder = side === "buy" ? "例如：加 100 股" : "例如：减三分之一";
+  plan.value = rung && rung.plan ? rung.plan : "";
+  const remove = el("button", "tiny", "去掉");
+  remove.type = "button";
+  row.append(price, plan, remove, el("p", "sub", ""));
+  price.addEventListener("change", () => commit(card));
+  plan.addEventListener("change", () => commit(card));
+  remove.addEventListener("click", () => {
+    row.remove();
+    commit(card);
+  });
+  return row;
+}
+function ladderColumn(card, side, title) {
+  const box = el("section", "ladder");
+  box.dataset.side = side;
+  const host = el("div", "rungs");
+  const add = el("button", "add-rung", "+ 再加一档");
+  add.type = "button";
+  add.addEventListener("click", () => {
+    if (host.querySelectorAll(".rung").length >= 6) return;
+    const row = rungRow(card, side, null);
+    host.append(row);
+    add.hidden = host.querySelectorAll(".rung").length >= 6;
+    row.querySelector('[data-role="price"]').focus();
+  });
+  box.append(el("h3", "", title), host, add);
+  return box;
+}
+function paintRungs(host, rows, price, fresh, side) {
+  let nextPrice = null;
+  if (price != null) {
+    for (const rung of rows) {
+      const hit = side === "buy" ? price <= rung.price : price >= rung.price;
+      if (!hit) {
+        nextPrice = rung.price;
+        break;
+      }
+    }
+  }
+  host.querySelectorAll(".rung").forEach((row) => {
+    const raw = row.querySelector('[data-role="price"]').value.trim();
+    const line = raw === "" ? null : Number(raw);
+    const known = line == null || Number.isNaN(line) ? null : rows.find((item) => Math.abs(item.price - line) < 0.0001);
+    row.querySelector(".sub").textContent = describe(price, line, side, fresh, !!(known && known.latched));
+    row.classList.toggle("next", nextPrice != null && known && Math.abs(known.price - nextPrice) < 0.0001);
+  });
+}
+function syncLadders(card, rule, price, fresh) {
+  for (const side of ["buy", "sell"]) {
+    const box = card.querySelector('[data-side="' + side + '"]');
+    const host = box.querySelector(".rungs");
+    host.querySelectorAll("[data-draft]").forEach((row) => {
+      if (row.contains(document.activeElement)) return;
+      const raw = row.querySelector('[data-role="price"]').value.trim();
+      const note = row.querySelector('[data-role="plan"]').value.trim();
+      if (!raw && !note) row.remove();
+    });
+    const rows = side === "buy" ? (rule.buys || []) : (rule.sells || []);
+    const signature = JSON.stringify(rows.map((rung) => [rung.price, rung.plan]));
+    const busy = !!host.querySelector("[data-draft]") || box.contains(document.activeElement);
+    if (!busy && host.dataset.signature !== signature) {
+      host.dataset.signature = signature;
+      host.replaceChildren();
+      for (const rung of rows) host.append(rungRow(card, side, rung));
+    }
+    box.querySelector(".add-rung").hidden = host.querySelectorAll(".rung").length >= 6;
+    paintRungs(host, rows, price, fresh, side);
+  }
+}
 function buildCard(rule) {
   const card = el("article", "card");
   card.dataset.id = rule.id;
@@ -1097,16 +1345,8 @@ function buildCard(rule) {
   const priceRow = el("div", "price-row");
   priceRow.append(el("div", "price"), el("div", "chg"));
   const quiet = el("div", "quiet");
-  const lines = el("div", "lines");
-  lines.append(lineBox("跌破加仓", "buy"), lineBox("涨到清仓", "sell"));
-  const plan = el("label", "plan");
-  const planInputCard = document.createElement("input");
-  planInputCard.type = "text";
-  planInputCard.maxLength = 80;
-  planInputCard.dataset.role = "plan";
-  planInputCard.placeholder = "到价时发给你，例如：只加 100 股，加完关掉软件";
-  planInputCard.autocomplete = "off";
-  plan.append(el("b", "", "交易计划"), planInputCard);
+  const ladders = el("div", "ladders");
+  ladders.append(ladderColumn(card, "buy", "跌破时"), ladderColumn(card, "sell", "涨到时"));
   const foot = el("div", "card-foot");
   const watch = el("label", "check");
   const enabled = document.createElement("input");
@@ -1115,7 +1355,7 @@ function buildCard(rule) {
   watch.append(enabled, document.createTextNode(" 监控中"));
   foot.append(watch, el("span", "last"));
   const cardError = el("p", "card-error");
-  card.append(top, priceRow, quiet, lines, plan, foot, cardError);
+  card.append(top, priceRow, quiet, ladders, foot, cardError);
   del.addEventListener("click", async () => {
     del.disabled = true;
     try {
@@ -1125,31 +1365,22 @@ function buildCard(rule) {
       del.disabled = false;
     }
   });
-  card.querySelectorAll("input").forEach((input) => {
-    input.addEventListener("change", () => commit(card));
-  });
+  enabled.addEventListener("change", () => commit(card));
   return card;
-}
-function lineBox(label, role) {
-  const box = el("div", "line");
-  const input = document.createElement("input");
-  input.type = "text";
-  input.inputMode = "decimal";
-  input.dataset.role = role;
-  input.autocomplete = "off";
-  box.append(el("b", "", label), input, el("p", "sub"));
-  return box;
 }
 async function commit(card) {
   const errorNode = card.querySelector(".card-error");
   try {
     await post("/api/rules/update", {
       id: card.dataset.id,
-      buy_below: card.querySelector('[data-role="buy"]').value.trim(),
-      sell_above: card.querySelector('[data-role="sell"]').value.trim(),
-      plan: card.querySelector('[data-role="plan"]').value.trim(),
+      buys: readLadder(card, "buy"),
+      sells: readLadder(card, "sell"),
       enabled: card.querySelector('[data-role="enabled"]').checked
     });
+    card.querySelectorAll("[data-draft]").forEach((row) => {
+      if (row.querySelector('[data-role="price"]').value.trim()) delete row.dataset.draft;
+    });
+    card.querySelectorAll(".rungs").forEach((host) => { delete host.dataset.signature; });
     errorNode.textContent = "";
   } catch (error) {
     errorNode.textContent = error.message;
@@ -1184,24 +1415,16 @@ function fillCard(card, rule) {
   }
   const price = quote && quote.price != null ? quote.price : null;
   const fresh = !!(quote && quote.fresh);
-  fillLine(card, "buy", rule.buy_below, describe(price, rule.buy_below, "buy", fresh));
-  fillLine(card, "sell", rule.sell_above, describe(price, rule.sell_above, "sell", fresh));
-  const planField = card.querySelector('[data-role="plan"]');
-  if (document.activeElement !== planField) planField.value = rule.plan || "";
+  syncLadders(card, rule, price, fresh);
   const enabled = card.querySelector('[data-role="enabled"]');
   if (document.activeElement !== enabled) enabled.checked = !!rule.enabled;
   card.classList.toggle("off", !rule.enabled);
-  const hotBuy = fresh && rule.buy_below != null && price != null && price <= rule.buy_below;
-  const hotSell = fresh && rule.sell_above != null && price != null && price >= rule.sell_above;
-  card.classList.toggle("hot-buy", hotBuy && !hotSell);
-  card.classList.toggle("hot-sell", hotSell);
-  const last = card.querySelector(".last");
-  last.textContent = rule.last_alert || (rule.buy_latched || rule.sell_latched ? "这条线已经提醒过" : "还没触发");
-}
-function fillLine(card, role, value, text) {
-  const input = card.querySelector('[data-role="' + role + '"]');
-  if (document.activeElement !== input) input.value = value == null ? "" : String(value);
-  input.parentElement.querySelector(".sub").textContent = text;
+  const hitBuy = fresh && price != null && (rule.buys || []).some((rung) => price <= rung.price);
+  const hitSell = fresh && price != null && (rule.sells || []).some((rung) => price >= rung.price);
+  card.classList.toggle("hot-buy", hitBuy && !hitSell);
+  card.classList.toggle("hot-sell", hitSell);
+  const latched = (rule.buys || []).concat(rule.sells || []).some((rung) => rung.latched);
+  card.querySelector(".last").textContent = rule.last_alert || (latched ? "有的档已经叫过你" : "还没触发");
 }
 
 function render(data) {
@@ -1223,7 +1446,7 @@ function render(data) {
   }
   if (!data.rules.length) {
     if (!list.querySelector(".empty")) {
-      list.append(el("p", "empty", "还没有监控。比如茅台跌破 1400 加仓，涨到 1600 清仓。"));
+      list.append(el("p", "empty", "还没有监控。加上之后，同一只股票可以再加几档。"));
     }
   } else {
     const empty = list.querySelector(".empty");
@@ -1260,14 +1483,14 @@ document.querySelector("#add").addEventListener("submit", async (event) => {
   button.disabled = true;
   formError.textContent = "";
   try {
+    const plan = planInput.value.trim();
     await post("/api/rules", {
       code: codeInput.value.trim(),
       symbol: codeInput.dataset.symbol || "",
       name: codeInput.dataset.name || "",
       board: codeInput.dataset.board || "",
-      buy_below: buyInput.value.trim(),
-      sell_above: sellInput.value.trim(),
-      plan: planInput.value.trim()
+      buys: buyInput.value.trim() ? [{price: buyInput.value.trim(), plan}] : [],
+      sells: sellInput.value.trim() ? [{price: sellInput.value.trim(), plan}] : []
     });
     codeInput.value = "";
     delete codeInput.dataset.symbol;
