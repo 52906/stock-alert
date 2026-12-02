@@ -1,0 +1,13 @@
+[Unit]
+Description=到价提醒
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stock-alert
+ExecStart=/usr/bin/python3 /opt/stock-alert/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

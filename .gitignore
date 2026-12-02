@@ -1,0 +1,12 @@
+# 密钥和本机配置
+server.env
+
+# 运行数据里会保存 token、webhook 和提醒规则
+alerts.json
+state.json
+alert.log
+*.tmp
+
+# Python 缓存
+__pycache__/
+*.py[cod]
